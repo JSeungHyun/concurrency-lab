@@ -10,7 +10,7 @@
 param(
     [ValidateSet('smoke', 'burst', 'load', 'stress', 'spike', 'soak')]
     [string]$Scenario = 'burst',
-    [string[]]$Strategies = @('naive', 'synchronized', 'pessimistic', 'optimistic', 'atomic-update', 'redisson-lock', 'redis-lua', 'stock-shard'),
+    [string[]]$Strategies = @('naive', 'synchronized', 'pessimistic', 'optimistic', 'atomic-update', 'db-fastreject', 'redisson-lock', 'redis-lua', 'stock-shard'),
     [int]$Quantity,
     [int]$Requests,
     [int]$Vus,

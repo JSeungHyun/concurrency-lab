@@ -17,13 +17,14 @@ $outDir = Join-Path $resultsDir "post\$Name"
 $imgDir = Join-Path $outDir 'images'
 New-Item -ItemType Directory -Force -Path $imgDir | Out-Null
 
-$order = @('naive', 'synchronized', 'pessimistic', 'optimistic', 'atomic-update', 'redisson-lock', 'redis-lua', 'stock-shard')
+$order = @('naive', 'synchronized', 'pessimistic', 'optimistic', 'atomic-update', 'db-fastreject', 'redisson-lock', 'redis-lua', 'stock-shard')
 $labels = @{
     'naive'         = '제어 없음'
     'synchronized'  = 'synchronized'
     'pessimistic'   = '비관적 락'
     'optimistic'    = '낙관적 락'
     'atomic-update' = '조건부 UPDATE'
+    'db-fastreject' = '매진 플래그'
     'redisson-lock' = 'Redisson 분산 락'
     'redis-lua'     = 'Redis Lua'
     'stock-shard'   = '재고 분할'
@@ -114,6 +115,7 @@ function Format-Median([string]$label) {
         ForEach-Object { Get-Content $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json }
     $rows = foreach ($g in ($all | Group-Object strategy)) {
         $rps = @($g.Group | ForEach-Object { [double]$_.performance.rps })
+        $rep = $g.Group[0]   # 발급/매진 분해는 회차마다 같아(정상 방법) 대표 1회차를 쓴다
         [pscustomobject]@{
             Strategy = $g.Name
             Rounds   = $g.Count
@@ -121,17 +123,19 @@ function Format-Median([string]$label) {
             Min      = ($rps | Measure-Object -Minimum).Minimum
             Max      = ($rps | Measure-Object -Maximum).Maximum
             Rps      = Get-Median $rps
-            P95      = Get-Median @($g.Group | ForEach-Object { [double]$_.performance.latencyMs.p95 })
+            Issued   = $rep.outcomes.issued
+            SoldOut  = $rep.outcomes.soldOut
+            Err      = Get-Median @($g.Group | ForEach-Object { [double]$_.performance.errorRate * 100 })
             P99      = Get-Median @($g.Group | ForEach-Object { [double]$_.performance.latencyMs.p99 })
         }
     }
     $lines = @(
-        '| 방법 | 정합성 | RPS (최소~최대) | p99 (ms) |',
-        '|---|---|---|---|'
+        '| 방법 | 정합성 | 발급 / 매진 | RPS (최소~최대) | 오류율 | p99 (ms) |',
+        '|---|---|---|---|---|---|'
     )
     foreach ($m in ($rows | Sort-Object Rps -Descending)) {
         $verdict = if ($m.Passed -eq $m.Rounds) { '통과' } else { '**실패**' }
-        $lines += "| $($labels[$m.Strategy]) | $verdict | **$(Fmt $m.Rps)** ($(Fmt $m.Min)~$(Fmt $m.Max)) | $(Fmt $m.P99) |"
+        $lines += "| $($labels[$m.Strategy]) | $verdict | $(Fmt $m.Issued) / $(Fmt $m.SoldOut) | **$(Fmt $m.Rps)** ($(Fmt $m.Min)~$(Fmt $m.Max)) | $($m.Err)% | $(Fmt $m.P99) |"
     }
     return $lines -join "`n"
 }

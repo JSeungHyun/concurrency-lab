@@ -14,7 +14,7 @@ function Get-Median([double[]]$values) {
 
 $root = Split-Path -Parent $PSScriptRoot
 $resultsDir = Join-Path $root 'results'
-$order = @('naive', 'synchronized', 'pessimistic', 'optimistic', 'atomic-update', 'redisson-lock', 'redis-lua', 'stock-shard')
+$order = @('naive', 'synchronized', 'pessimistic', 'optimistic', 'atomic-update', 'db-fastreject', 'redisson-lock', 'redis-lua', 'stock-shard')
 
 $reports = Get-ChildItem -Path $resultsDir -Filter "$Session*.json" -File |
     Where-Object { $_.Name -notlike 'comparison*' } |

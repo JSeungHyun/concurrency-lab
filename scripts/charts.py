@@ -9,8 +9,8 @@ RESULTS = os.path.join(ROOT, "results")
 OUT = os.path.join(RESULTS, "charts")
 LABELS = {
     "naive": "제어 없음", "synchronized": "synchronized", "pessimistic": "비관적 락",
-    "optimistic": "낙관적 락", "atomic-update": "조건부 UPDATE", "redisson-lock": "Redisson 분산 락",
-    "redis-lua": "Redis Lua", "stock-shard": "재고 분할",
+    "optimistic": "낙관적 락", "atomic-update": "조건부 UPDATE", "db-fastreject": "매진 플래그",
+    "redisson-lock": "Redisson 분산 락", "redis-lua": "Redis Lua", "stock-shard": "재고 분할",
 }
 SURFACE, TEXT, MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e6e5e1"
 S1, S2 = "#2a78d6", "#eb6834"
@@ -125,7 +125,8 @@ def main():
 
     if a.small and a.big:
         small, big = median_rps(f"{a.small}-r*_burst_*.json"), median_rps(f"{a.big}-r*_burst_*.json")
-        keys = sorted((k for k in big if k in small), key=lambda k: -big[k])
+        # 제어 없음은 정합성이 깨져 처리량을 같은 잣대로 비교할 수 없으므로 차트에서 뺀다(표의 발급/매진 열이 대신 설명).
+        keys = sorted((k for k in big if k in small and k != "naive"), key=lambda k: -big[k])
         chart_hbars("매진 상황의 처리량 (RPS)", "쿠폰 100장 · 3회 중앙값 · 높을수록 좋음",
                     [(LABELS[k], [small[k], big[k]]) for k in keys],
                     [("요청 3,000건 / 동시 200명", S1), ("요청 30,000건 / 동시 1,000명", S2)],
