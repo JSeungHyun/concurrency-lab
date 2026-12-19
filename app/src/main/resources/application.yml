@@ -16,6 +16,14 @@ spring:
     redis:
       host: ${REDIS_HOST:localhost}
       port: 6379
+  rabbitmq:
+    host: ${RABBIT_HOST:localhost}
+    port: 5672
+    listener:
+      simple:
+        concurrency: 1
+        max-concurrency: 1
+        # ack 모드와 prefetch 는 RabbitConfig 가 coupon.async-ack 에 맞춰 정한다.
   threads:
     virtual:
       enabled: ${VIRTUAL_THREADS:false}
@@ -29,6 +37,12 @@ coupon:
   lock-wait-ms: ${LOCK_WAIT_MS:10000}
   optimistic-max-retries: ${OPTIMISTIC_MAX_RETRIES:100}
   stock-slots: ${STOCK_SLOTS:10}
+  async-batch-size: ${ASYNC_BATCH_SIZE:200}
+  async-flush-ms: ${ASYNC_FLUSH_MS:50}
+  # 큐에 처리 완료를 알리는 시점. after-write: DB 에 쓴 뒤 / on-receive: 큐에서 꺼내자마자
+  async-ack: ${ASYNC_ACK:after-write}
+  # after-write 에서 RabbitMQ 가 처리 완료 알림 없이 보내 줄 수 있는 최대 메시지 수
+  rabbit-prefetch: ${RABBIT_PREFETCH:1000}
 
 management:
   endpoints:

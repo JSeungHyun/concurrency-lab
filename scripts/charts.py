@@ -11,6 +11,7 @@ LABELS = {
     "naive": "제어 없음", "synchronized": "synchronized", "pessimistic": "비관적 락",
     "optimistic": "낙관적 락", "atomic-update": "조건부 UPDATE", "db-fastreject": "매진 플래그",
     "redisson-lock": "Redisson 분산 락", "redis-lua": "Redis Lua", "stock-shard": "재고 분할",
+    "redis-decr": "Redis 재고(동기)", "redis-stream": "Redis Streams", "rabbitmq": "RabbitMQ",
 }
 SURFACE, TEXT, MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e6e5e1"
 S1, S2 = "#2a78d6", "#eb6834"
@@ -28,6 +29,17 @@ def median_rps(pattern):
     for f in glob.glob(os.path.join(RESULTS, pattern)):
         r = json.load(open(f, encoding="utf-8-sig"))
         by.setdefault(r["strategy"], []).append(r["performance"]["rps"])
+    return {k: statistics.median(v) for k, v in by.items()}
+
+
+def median_drain(pattern):
+    """strategy -> 드레인 시간(ms) 회차 중앙값. consistency 가 없으면 건너뛴다. 제한 초과(-1)는 뺀다."""
+    by = {}
+    for f in glob.glob(os.path.join(RESULTS, pattern)):
+        r = json.load(open(f, encoding="utf-8-sig"))
+        c = r.get("consistency")
+        if c and c.get("drainMs", -1) >= 0:
+            by.setdefault(r["strategy"], []).append(c["drainMs"])
     return {k: statistics.median(v) for k, v in by.items()}
 
 
@@ -121,6 +133,7 @@ def write(path, html, width, height):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--small"); p.add_argument("--big"); p.add_argument("--ample"); p.add_argument("--slots")
+    p.add_argument("--part3")
     a = p.parse_args()
 
     if a.small and a.big:
@@ -145,6 +158,22 @@ def main():
         pts.sort()
         chart_columns("재고 분할: 슬롯 수에 따른 처리량 (RPS)", "쿠폰 3,000장 / 요청 3,000건 / 동시 200명 · 3회 중앙값",
                       [(f"{n}개", v) for n, v in pts], "슬롯 수", os.path.join(OUT, "chart-slots.png"))
+    if a.part3:
+        # 재고 충분 조건에서 쓰기를 비동기로 뺐을 때의 응답 처리량.
+        ample = median_rps(f"{a.part3}-ample-r*_burst_*.json")
+        order = ["redis-lua", "stock-shard", "redis-decr", "redis-stream", "rabbitmq"]
+        keys = sorted((k for k in order if k in ample), key=lambda k: -ample[k])
+        chart_hbars("재고 충분 + 비동기 쓰기의 응답 처리량 (RPS)",
+                    "쿠폰 3,000장 / 요청 3,000건 / 동시 200명 · 중앙값 · 높을수록 좋음",
+                    [(LABELS[k], [ample[k]]) for k in keys], [("RPS", S1)],
+                    os.path.join(OUT, "chart-part3-ample.png"))
+        # 일관성 비용: 응답이 끝난 뒤 DB 가 따라잡는 데 걸린 시간.
+        drain = median_drain(f"{a.part3}-ample-r*_burst_*.json")
+        # 동기/참조 전략은 드레인이 사실상 0 이라 비동기(의미 있는 밀림)만 그린다.
+        dpts = [(LABELS[k], drain[k]) for k in order if k in drain and drain[k] > 20]
+        if dpts:
+            chart_columns("비동기 쓰기의 드레인 시간 (ms)", "응답 종료 후 DB 가 예약을 모두 반영하기까지 · 중앙값 · 낮을수록 좋음",
+                          dpts, "전략", os.path.join(OUT, "chart-part3-drain.png"))
 
 
 if __name__ == "__main__":

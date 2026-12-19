@@ -29,15 +29,30 @@ services:
       timeout: 3s
       retries: 30
 
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    ports:
+      - "${RABBIT_PORT:-15672}:5672"
+      - "${RABBIT_UI_PORT:-15673}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
   app:
     build: ./app
     environment:
       DB_HOST: mysql
       REDIS_HOST: redis
+      RABBIT_HOST: rabbitmq
       DB_POOL_SIZE: ${DB_POOL_SIZE:-20}
       TOMCAT_MAX_THREADS: ${TOMCAT_MAX_THREADS:-200}
       VIRTUAL_THREADS: ${VIRTUAL_THREADS:-false}
       STOCK_SLOTS: ${STOCK_SLOTS:-10}
+      ASYNC_BATCH_SIZE: ${ASYNC_BATCH_SIZE:-200}
+      ASYNC_FLUSH_MS: ${ASYNC_FLUSH_MS:-50}
+      ASYNC_ACK: ${ASYNC_ACK:-after-write}
       JAVA_OPTS: ${JAVA_OPTS:--Xms512m -Xmx512m}
     ports:
       - "8080:8080"
@@ -45,6 +60,8 @@ services:
       mysql:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      rabbitmq:
         condition: service_healthy
     # 실험 간 비교가 가능하도록 앱 자원을 고정한다
     deploy:

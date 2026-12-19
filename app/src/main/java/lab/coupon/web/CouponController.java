@@ -13,6 +13,7 @@ import lab.coupon.issue.IssueException;
 import lab.coupon.issue.IssueResult;
 import lab.coupon.issue.strategy.OptimisticLockIssuer;
 import lab.coupon.issue.strategy.RedisLuaIssuer;
+import lab.coupon.issue.strategy.RedisStockReserver;
 import lab.coupon.issue.strategy.StockShardIssuer;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -34,18 +35,20 @@ public class CouponController {
     private final RedisLuaIssuer redisLuaIssuer;
     private final StockShardIssuer stockShardIssuer;
     private final OptimisticLockIssuer optimisticLockIssuer;
+    private final RedisStockReserver redisStockReserver;
     private final Map<String, CouponIssuer> issuers;
 
     public CouponController(CouponRepository couponRepository, CouponIssueRepository issueRepository,
                             CouponStockRepository stockRepository, RedisLuaIssuer redisLuaIssuer,
                             StockShardIssuer stockShardIssuer, OptimisticLockIssuer optimisticLockIssuer,
-                            List<CouponIssuer> issuers) {
+                            RedisStockReserver redisStockReserver, List<CouponIssuer> issuers) {
         this.couponRepository = couponRepository;
         this.issueRepository = issueRepository;
         this.stockRepository = stockRepository;
         this.redisLuaIssuer = redisLuaIssuer;
         this.stockShardIssuer = stockShardIssuer;
         this.optimisticLockIssuer = optimisticLockIssuer;
+        this.redisStockReserver = redisStockReserver;
         this.issuers = issuers.stream().collect(Collectors.toMap(CouponIssuer::strategy, Function.identity()));
     }
 
@@ -60,6 +63,7 @@ public class CouponController {
         Coupon coupon = couponRepository.save(new Coupon(request.name(), request.totalQuantity()));
         redisLuaIssuer.registerTotal(coupon.getId(), coupon.getTotalQuantity());
         stockShardIssuer.registerSlots(coupon.getId(), coupon.getTotalQuantity());
+        redisStockReserver.register(coupon.getId(), coupon.getTotalQuantity());
         return ResponseEntity.status(HttpStatus.CREATED).body(Map.of("id", coupon.getId()));
     }
 
@@ -80,6 +84,26 @@ public class CouponController {
                 "issuedRows", issuedRows,
                 "overIssued", issuedRows > coupon.getTotalQuantity(),
                 "counterMatchesRows", issuedQuantity == issuedRows);
+    }
+
+    /**
+     * 비동기 쓰기 전략의 드레인 측정용. reserved(Redis 에서 빠진 재고) 대비 persisted(DB 행 수)의
+     * 차이(lag)를 돌려준다. 하네스가 폴링해 응답 종료 후 DB 가 따라잡는 데 걸린 시간을 잰다.
+     * Redis 재고 키가 없는(= 비동기 전략이 아닌) 쿠폰은 lag 0 으로 본다.
+     */
+    @GetMapping("/coupons/{couponId}/async-status")
+    public Map<String, Object> asyncStatus(@PathVariable long couponId) {
+        Coupon coupon = couponRepository.findById(couponId)
+                .orElseThrow(() -> new IssueException(IssueResult.NOT_FOUND));
+        long persisted = issueRepository.countByCouponId(couponId);
+        Long remaining = redisStockReserver.remaining(couponId);
+        long reserved = remaining == null ? persisted : coupon.getTotalQuantity() - remaining;
+        long lag = Math.max(0, reserved - persisted);
+        return Map.of(
+                "reserved", reserved,
+                "persisted", persisted,
+                "lag", lag,
+                "stockRemaining", remaining == null ? -1 : remaining);
     }
 
     @PostMapping("/coupons/{couponId}/issue")

@@ -19,6 +19,10 @@ const STRATEGY = __ENV.STRATEGY || 'naive';
 const SCENARIO = (__ENV.SCENARIO || 'burst').toLowerCase();
 const RUN_ID = __ENV.RUN_ID || new Date().toISOString().replace(/[:.]/g, '-');
 const WARMUP = __ENV.WARMUP === '1';
+// 비동기 쓰기 전략(redis-stream, rabbitmq)일 때 1. 부하가 끝난 뒤 DB 가 따라잡을 때까지
+// 기다려 드레인 시간을 재고, 그 다음에 정합성을 판정한다(안 그러면 거짓 미발급이 잡힌다).
+const DRAIN = __ENV.DRAIN === '1';
+const DRAIN_TIMEOUT_MS = num('DRAIN_TIMEOUT_MS', 60000);
 
 const SLO = { p95Ms: 500, p99Ms: 1000, errorRate: 0.01 };
 const SLO_SCENARIOS = ['load', 'spike', 'soak'];
@@ -41,6 +45,10 @@ const issuedRows = new Gauge('coupon_issued_rows');
 const issuedCounter = new Gauge('coupon_issued_counter');
 const totalQuantity = new Gauge('coupon_total');
 const optimisticRetries = new Gauge('optimistic_retries');
+// 비동기 쓰기의 일관성 비용
+const drainMs = new Gauge('coupon_drain_ms');
+const peakLag = new Gauge('coupon_peak_lag');
+const residualLag = new Gauge('coupon_residual_lag');
 
 http.setResponseCallback(http.expectedStatuses(200, 409));
 
@@ -74,11 +82,33 @@ export default function (data) {
 }
 
 export function teardown(data) {
+  if (DRAIN) {
+    drainToConsistency(data.couponId);
+  }
   const coupon = http.get(`${BASE_URL}/api/coupons/${data.couponId}`).json();
   issuedRows.add(coupon.issuedRows);
   issuedCounter.add(coupon.issuedQuantity);
   totalQuantity.add(coupon.totalQuantity);
   optimisticRetries.add(http.get(`${BASE_URL}/api/stats`).json('optimisticRetries') - data.retriesBefore);
+}
+
+// 부하 종료 시점의 lag(≈ 최대 밀림)을 재고, DB 가 따라잡을 때까지 폴링해 드레인 시간을 측정한다.
+function drainToConsistency(couponId) {
+  const start = Date.now();
+  let lag = asyncLag(couponId);
+  peakLag.add(lag);
+  while (lag > 0 && Date.now() - start < DRAIN_TIMEOUT_MS) {
+    sleep(0.2);
+    lag = asyncLag(couponId);
+  }
+  // 제한 시간 안에 못 따라잡으면 드레인 시간을 -1 로 두고 남은 lag 을 기록한다.
+  drainMs.add(lag > 0 ? -1 : Date.now() - start);
+  residualLag.add(lag);
+}
+
+function asyncLag(couponId) {
+  const res = http.get(`${BASE_URL}/api/coupons/${couponId}/async-status`);
+  return res.status === 200 ? res.json('lag') : 0;
 }
 
 export function handleSummary(data) {
@@ -291,6 +321,11 @@ function buildReport(data) {
     },
     slo: sloResult(data),
     optimisticRetries: metric(data, 'optimistic_retries', 'value'),
+    consistency: DRAIN ? {
+      peakLag: metric(data, 'coupon_peak_lag', 'value'),
+      drainMs: metric(data, 'coupon_drain_ms', 'value'),
+      residualLag: metric(data, 'coupon_residual_lag', 'value'),
+    } : null,
   };
 }
 
@@ -313,6 +348,10 @@ function renderMarkdown(r) {
   const i = r.integrity;
   const o = r.outcomes;
   const p = r.performance;
+  const c = r.consistency;
+  const consistency = c
+    ? `\n## 일관성 비용 (비동기 쓰기)\n\n| 부하 종료 시 밀림 (peak lag) | 드레인 시간 (ms) | 잔여 lag |\n|---|---|---|\n| ${c.peakLag} | ${c.drainMs < 0 ? '제한 시간 초과' : c.drainMs} | ${c.residualLag} |\n`
+    : '';
   const slo = r.slo
     ? `\n## SLO: ${r.slo.passed ? 'PASS' : 'FAIL'}\n\n| 기준 | 결과 |\n|---|---|\n${
       Object.entries(r.slo.checks).map(([expr, ok]) => `| \`${expr}\` | ${ok ? 'PASS' : 'FAIL'} |`).join('\n')}\n`
@@ -343,5 +382,5 @@ ${slo}
 | 소요(s) | RPS | 오류율 | avg | p50 | p95 | p99 | max (ms) |
 |---|---|---|---|---|---|---|---|
 | ${p.durationSec} | ${p.rps} | ${(p.errorRate * 100).toFixed(2)}% | ${p.latencyMs.avg} | ${p.latencyMs.p50} | ${p.latencyMs.p95} | ${p.latencyMs.p99} | ${p.latencyMs.max} |
-${r.strategy === 'optimistic' ? `\n낙관적 락 재시도: ${r.optimisticRetries}회\n` : ''}${o.dropped > 0 ? '\n> ⚠️ dropped 가 0 이 아니다. 목표 도착률을 k6 가 못 냈으므로 MAX_VUS 를 늘리거나 결과를 부하 발생기 한계로 해석한다.\n' : ''}`;
+${consistency}${r.strategy === 'optimistic' ? `\n낙관적 락 재시도: ${r.optimisticRetries}회\n` : ''}${o.dropped > 0 ? '\n> ⚠️ dropped 가 0 이 아니다. 목표 도착률을 k6 가 못 냈으므로 MAX_VUS 를 늘리거나 결과를 부하 발생기 한계로 해석한다.\n' : ''}`;
 }
