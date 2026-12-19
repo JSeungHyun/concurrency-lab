@@ -1,5 +1,5 @@
 ﻿# 전략별 동시성 QA 테스트(JUnit)를 compose 네트워크 안에서 실행한다.
-# mysql·redis 컨테이너가 떠 있어야 한다. 결과 리포트: app/build/reports/tests/test/index.html
+# mysql·redis·rabbitmq 컨테이너가 떠 있어야 한다. 결과 리포트: app/build/reports/tests/test/index.html
 #   .\scripts\qa.ps1
 #   .\scripts\qa.ps1 -Tests '*재고_분할*'
 param(
@@ -9,7 +9,7 @@ param(
 $root = Split-Path -Parent $PSScriptRoot
 $app = Join-Path $root 'app'
 
-docker compose -f (Join-Path $root 'docker-compose.yml') up -d mysql redis | Out-Null
+docker compose -f (Join-Path $root 'docker-compose.yml') up -d mysql redis rabbitmq | Out-Null
 
 $filter = @()
 if ($Tests) {
@@ -18,7 +18,7 @@ if ($Tests) {
 
 docker run --rm `
     --network concurrency-lab_default `
-    -e DB_HOST=mysql -e REDIS_HOST=redis `
+    -e DB_HOST=mysql -e REDIS_HOST=redis -e RABBIT_HOST=rabbitmq `
     -v "${app}:/workspace" `
     -v concurrency-lab-gradle:/home/gradle/.gradle `
     -w /workspace `

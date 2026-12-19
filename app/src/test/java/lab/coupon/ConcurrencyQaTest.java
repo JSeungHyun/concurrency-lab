@@ -29,7 +29,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 
 /**
  * 전략마다 같은 동시 요청을 실제 MySQL·Redis 에 쏘고, 결과 정합성을 검사한다.
- * docker compose 의 mysql·redis 가 떠 있어야 한다 (scripts/qa.ps1 이 compose 네트워크 안에서 실행한다).
+ * docker compose 의 mysql·redis·rabbitmq 가 떠 있어야 한다 (scripts/qa.ps1 이 compose 네트워크 안에서 실행한다).
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 class ConcurrencyQaTest {
@@ -54,13 +54,14 @@ class ConcurrencyQaTest {
     void 모든_전략이_등록되어_있다() {
         assertThat(issuers.keySet()).containsExactlyInAnyOrder(
                 "naive", "synchronized", "pessimistic", "optimistic",
-                "atomic-update", "redisson-lock", "redis-lua", "stock-shard");
+                "atomic-update", "db-fastreject", "redisson-lock", "redis-lua", "stock-shard",
+                "redis-decr", "redis-stream", "rabbitmq");
     }
 
     /** 재고 부족: 50장에 300명. 정확히 50장만 나가고 나머지는 매진이어야 한다. */
     @ParameterizedTest(name = "{displayName} [{0}]")
     @ValueSource(strings = {"synchronized", "pessimistic", "optimistic",
-            "atomic-update", "redisson-lock", "redis-lua", "stock-shard"})
+            "atomic-update", "db-fastreject", "redisson-lock", "redis-lua", "stock-shard", "redis-decr"})
     void 재고_부족_상황에서_초과_발급이_없다(String strategy) throws Exception {
         long couponId = createCoupon(50);
         Outcome outcome = fire(strategy, couponId, distinctUsers(300));
@@ -75,7 +76,7 @@ class ConcurrencyQaTest {
     /** 재고 충분: 200장에 200명. 재고가 남았는데 실패하는 요청이 없어야 한다. */
     @ParameterizedTest(name = "{displayName} [{0}]")
     @ValueSource(strings = {"synchronized", "pessimistic", "optimistic",
-            "atomic-update", "redisson-lock", "redis-lua", "stock-shard"})
+            "atomic-update", "db-fastreject", "redisson-lock", "redis-lua", "stock-shard", "redis-decr"})
     void 재고_충분_상황에서_전원_발급된다(String strategy) throws Exception {
         long couponId = createCoupon(200);
         Outcome outcome = fire(strategy, couponId, distinctUsers(200));
@@ -89,7 +90,7 @@ class ConcurrencyQaTest {
     /** 같은 사용자가 20번 동시에 눌러도 1장만 받는다. */
     @ParameterizedTest(name = "{displayName} [{0}]")
     @ValueSource(strings = {"synchronized", "pessimistic", "optimistic",
-            "atomic-update", "redisson-lock", "redis-lua", "stock-shard"})
+            "atomic-update", "db-fastreject", "redisson-lock", "redis-lua", "stock-shard", "redis-decr"})
     void 같은_사용자의_동시_요청은_한_장만_발급된다(String strategy) throws Exception {
         long couponId = createCoupon(10);
         long userId = USER_SEQ.incrementAndGet();
@@ -103,6 +104,38 @@ class ConcurrencyQaTest {
         assertThat(outcome.issued()).isEqualTo(1);
         assertThat(rows(coupon)).isEqualTo(1);
         assertThat(counter(coupon)).as("롤백된 요청이 카운터를 남기면 안 된다").isEqualTo(1);
+    }
+
+    /** 비동기 기록: 응답은 큐에 넣고 바로 온다. DB 반영이 끝난 뒤 50장만 기록됐는지 본다. */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @ValueSource(strings = {"redis-stream", "rabbitmq"})
+    void 비동기_기록도_반영이_끝나면_초과_발급이_없다(String strategy) throws Exception {
+        long couponId = createCoupon(50);
+        Outcome outcome = fire(strategy, couponId, distinctUsers(300));
+        Map<String, Object> coupon = awaitPersisted(couponId);
+
+        assertThat(outcome.issued()).as("성공 응답 수").isEqualTo(50);
+        assertThat(outcome.failures()).as("매진 외 실패").isEmpty();
+        assertThat(rows(coupon)).as("발급 행 수").isEqualTo(50);
+        assertThat(counter(coupon)).as("카운터").isEqualTo(50);
+    }
+
+    /** 비동기 기록: 같은 사용자가 20번 동시에 눌러도 DB 에는 1장만 남는다. */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @ValueSource(strings = {"redis-stream", "rabbitmq"})
+    void 비동기_기록도_같은_사용자는_한_장만_발급된다(String strategy) throws Exception {
+        long couponId = createCoupon(10);
+        long userId = USER_SEQ.incrementAndGet();
+        List<Long> sameUser = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            sameUser.add(userId);
+        }
+        Outcome outcome = fire(strategy, couponId, sameUser);
+        Map<String, Object> coupon = awaitPersisted(couponId);
+
+        assertThat(outcome.issued()).isEqualTo(1);
+        assertThat(rows(coupon)).isEqualTo(1);
+        assertThat(counter(coupon)).isEqualTo(1);
     }
 
     /** 대조군: 제어 없음은 동시 요청에서 깨져야 실험이 성립한다. */
@@ -131,6 +164,19 @@ class ConcurrencyQaTest {
     private long createCoupon(int quantity) {
         Map<String, Object> body = controller.create(new CreateCouponRequest("qa", quantity)).getBody();
         return ((Number) body.get("id")).longValue();
+    }
+
+    /** Redis 에서 빠진 재고만큼 DB 에 기록될 때까지 최대 15초 기다린다. */
+    private Map<String, Object> awaitPersisted(long couponId) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 15_000;
+        while (System.currentTimeMillis() < deadline) {
+            long lag = ((Number) controller.asyncStatus(couponId).get("lag")).longValue();
+            if (lag == 0) {
+                break;
+            }
+            Thread.sleep(100);
+        }
+        return controller.get(couponId);
     }
 
     private static List<Long> distinctUsers(int count) {
